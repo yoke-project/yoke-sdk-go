@@ -624,7 +624,7 @@ type Offer struct {
 }
 
 const (
-	keyWidth     = 32
+	keyWidth     = 16
 	labelCeiling = 64
 )
 

@@ -55,8 +55,8 @@ func DeclarationFor(getenv func(string) string) plugin.Declaration {
 	}
 	// With `families`, a family of two members that stops when nobody receives it.
 	if slices.Contains(features, "families") {
-		d.Streams = append(d.Streams, plugin.Stream{ID: "conformance.members", Family: true, Instances: 2, StopsUnwatched: true})
-		d.Capabilities = append(d.Capabilities, plugin.Capability{Name: "stream.members.publish", Governs: plugin.Object{Stream: "conformance.members"}})
+		d.Streams = append(d.Streams, plugin.Stream{ID: "conformance.fam", Family: true, Instances: 2, StopsUnwatched: true})
+		d.Capabilities = append(d.Capabilities, plugin.Capability{Name: "stream.fam.publish", Governs: plugin.Object{Stream: "conformance.fam"}})
 	}
 	return d
 }
