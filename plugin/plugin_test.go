@@ -189,7 +189,7 @@ func TestNothingTheModelDoesNotHaveCanBeDeclared(t *testing.T) {
 		typ := reflect.TypeOf(value)
 		for i := range typ.NumField() {
 			name := strings.ToLower(typ.Field(i).Name)
-			for _, absent := range []string{"endpoint", "autostart", "digest", "description", "label"} {
+			for _, absent := range []string{"endpoint", "autostart", "digest", "description"} {
 				if strings.Contains(name, absent) {
 					t.Errorf("%s offers %s", typ.Name(), typ.Field(i).Name)
 				}
