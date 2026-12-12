@@ -48,9 +48,15 @@ func Declaration() plugin.Declaration {
 // key it does not know. With `rewrites`, the harness needs the secret `token` and rewrites it.
 func DeclarationFor(getenv func(string) string) plugin.Declaration {
 	d := Declaration()
-	if slices.Contains(strings.Split(getenv("CONFORMANCE_FEATURES"), ","), "rewrites") {
+	features := strings.Split(getenv("CONFORMANCE_FEATURES"), ",")
+	if slices.Contains(features, "rewrites") {
 		d.Needs = append(d.Needs, "secret:token")
 		d.Rewrites = []string{"token"}
+	}
+	// With `families`, a family of two members that stops when nobody receives it.
+	if slices.Contains(features, "families") {
+		d.Streams = append(d.Streams, plugin.Stream{ID: "conformance.members", Family: true, Instances: 2, StopsUnwatched: true})
+		d.Capabilities = append(d.Capabilities, plugin.Capability{Name: "stream.members.publish", Governs: plugin.Object{Stream: "conformance.members"}})
 	}
 	return d
 }
@@ -179,7 +185,7 @@ func (h *state) do(ctx context.Context, d line, getenv func(string) string, send
 		return line{Value: map[string]any{"outcome": outcome, "granted": scope(a.Granted), "withheld": scope(a.Withheld)}}
 	}
 	if h.unit == nil {
-		if d.Verb == "close" || d.Verb == "emit" || d.Verb == "emit-sized" || d.Verb == "report-health" || d.Verb == "report" || d.Verb == "ack" || d.Verb == "answer" || d.Verb == "fail" || d.Verb == "rewrite" {
+		if d.Verb == "close" || d.Verb == "emit" || d.Verb == "emit-sized" || d.Verb == "report-health" || d.Verb == "report" || d.Verb == "ack" || d.Verb == "answer" || d.Verb == "fail" || d.Verb == "rewrite" || d.Verb == "offer" || d.Verb == "withdraw" {
 			return line{Value: map[string]any{"failed": true, "started": false}}
 		}
 		return line{Unrecognised: true}
@@ -220,6 +226,12 @@ func (h *state) do(ctx context.Context, d line, getenv func(string) string, send
 	case "fail":
 		// A question or a command the Core sent, failed with a code and a message, correlated to it.
 		err = h.unit.Fail(arg("about"), arg("code"), arg("message"))
+	case "offer":
+		// A member of a family, with the largest frame and the label the suite names, if it names them.
+		maxFrame, _ := d.Args["max_frame"].(float64)
+		_, err = h.unit.Offer(arg("family"), arg("key"), plugin.Offer{MaxFrame: int64(maxFrame), Label: arg("label")})
+	case "withdraw":
+		err = h.unit.Withdraw(arg("family"), arg("key"))
 	case "rewrite":
 		// The secret the suite placed, at the path the Core resolved for it.
 		if arg("secret") != "token" || getenv("CONFORMANCE_SECRET") == "" {

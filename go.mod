@@ -3,7 +3,7 @@ module github.com/yoke-project/yoke-sdk-go
 go 1.26
 
 require (
-	github.com/yoke-project/yoke/proto v0.8.0
+	github.com/yoke-project/yoke/proto v0.8.1-0.20261212141712-996004f5f3b8
 	go.yaml.in/yaml/v3 v3.0.5
 	golang.org/x/sys v0.47.0
 	google.golang.org/grpc v1.84.0

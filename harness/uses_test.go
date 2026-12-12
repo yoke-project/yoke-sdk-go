@@ -10,6 +10,7 @@ import (
 	pluginv1 "github.com/yoke-project/yoke/proto/yoke/plugin/v1"
 
 	"github.com/yoke-project/yoke-sdk-go/harness"
+	"github.com/yoke-project/yoke-sdk-go/plugin"
 )
 
 // std: yoke-sdk-go:the-harness.12
@@ -55,5 +56,43 @@ func TestTheSecretItRewritesIsDeclaredWhereTheSuiteNamesItAndRewritten(t *testin
 	}
 	if got, _ := os.ReadFile(path); string(got) != "second" {
 		t.Fatalf("the secret holds %q", got)
+	}
+}
+
+// std: yoke-sdk-go:the-harness.14
+func TestAFamilyIsDeclaredWhereTheSuiteNamesItAndOfferedAndWithdrawn(t *testing.T) {
+	plain := harness.DeclarationFor(func(string) string { return "max_frame,rewrites" })
+	if strings.Contains(string(plain.Manifest()), "family") {
+		t.Fatalf("a suite naming no `families` was described\n%s", plain.Manifest())
+	}
+	named := harness.DeclarationFor(func(k string) string { return map[string]string{"CONFORMANCE_FEATURES": "max_frame,families"}[k] })
+	i := slices.IndexFunc(named.Streams, func(s plugin.Stream) bool { return s.Family })
+	if i < 0 || named.Streams[i].Instances != 2 || !named.Streams[i].StopsUnwatched ||
+		!slices.ContainsFunc(named.Capabilities, func(c plugin.Capability) bool { return c.Governs.Stream == named.Streams[i].ID }) {
+		t.Fatalf("a suite naming `families` was described\n%s", named.Manifest())
+	}
+	family := named.Streams[i].ID
+	c := &channel{answer: func(req *pluginv1.RegisterRequest) *pluginv1.RegisterResponse {
+		r := restricted(req)
+		r.Outcome, r.Granted, r.Withheld = pluginv1.RegisterResponse_OUTCOME_ACCEPTED, req.Declared, &pluginv1.Surface{}
+		return r
+	}}
+	s, _, _ := started(t, c, "CONFORMANCE_FEATURES", "max_frame,families")
+	s.directive(t, "start", nil)
+	<-c.opened
+	for _, d := range []struct {
+		verb    string
+		args    map[string]any
+		refusal any
+	}{
+		{"offer", map[string]any{"family": family, "key": "one", "label": "text/plain"}, nil},
+		{"offer", map[string]any{"family": family, "key": "two", "max_frame": float64(2 << 20)}, "stream.member.max_frame"},
+		{"offer", map[string]any{"family": family, "key": "one"}, "stream.member.offered"},
+		{"withdraw", map[string]any{"family": family, "key": "one"}, nil},
+		{"withdraw", map[string]any{"family": family, "key": "one"}, "stream.member.unknown"},
+	} {
+		if _, res := s.directive(t, d.verb, d.args); res["refusal"] != d.refusal {
+			t.Errorf("%s %v answered %v, want the refusal %v", d.verb, d.args, res, d.refusal)
+		}
 	}
 }

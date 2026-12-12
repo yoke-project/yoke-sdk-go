@@ -17,6 +17,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -62,6 +63,17 @@ type Stream struct {
 	ToleratesReorder bool
 	// MaxFrame is the largest payload the stream emits, in bytes; zero is the Core's default, 1 MiB.
 	MaxFrame int64
+	// Family makes the stream a kind rather than a stream: its members, <ID>.<key>, are offered while the
+	// unit runs, with Offer, and each is started and emitted on as any stream.
+	Family bool
+	// Instances is how many members a family may have offered at once; zero is the Core's default, 8.
+	Instances int
+	// Label is what the data is, as a media type: printable ASCII, at most 64 bytes. The Core carries it
+	// to clients and never reads it.
+	Label string
+	// StopsUnwatched has the Core stop the stream, or a family's member, when it flows with nobody
+	// receiving it.
+	StopsUnwatched bool
 }
 
 // Capability is what an operator may grant, governing exactly one object.
@@ -89,6 +101,10 @@ func (d Declaration) Manifest() []byte {
 		ToleratesLoss    bool   `yaml:"tolerates_loss,omitempty"`
 		ToleratesReorder bool   `yaml:"tolerates_reorder,omitempty"`
 		MaxFrame         int64  `yaml:"max_frame,omitempty"`
+		Family           bool   `yaml:"family,omitempty"`
+		Instances        int    `yaml:"instances,omitempty"`
+		Label            string `yaml:"label,omitempty"`
+		StopsUnwatched   bool   `yaml:"stops_unwatched,omitempty"`
 	}
 	type use struct {
 		Need   string `yaml:"need"`
@@ -133,7 +149,8 @@ func (d Declaration) Manifest() []byte {
 	}{Rewrites: d.Rewrites, Manifest: 1, ID: d.ID, Protocol: base.PluginContract, Needs: d.Needs,
 		Commands: ids(d.Commands), Queries: ids(d.Queries), Occurrences: ids(d.Occurrences)}
 	for _, s := range d.Streams {
-		m.Streams = append(m.Streams, entry{ID: s.ID, ToleratesLoss: s.ToleratesLoss, ToleratesReorder: s.ToleratesReorder, MaxFrame: s.MaxFrame})
+		m.Streams = append(m.Streams, entry{ID: s.ID, ToleratesLoss: s.ToleratesLoss, ToleratesReorder: s.ToleratesReorder, MaxFrame: s.MaxFrame,
+			Family: s.Family, Instances: s.Instances, Label: s.Label, StopsUnwatched: s.StopsUnwatched})
 	}
 	for need, u := range d.Uses {
 		if m.Uses == nil {
@@ -234,8 +251,11 @@ type Unit struct {
 	done      chan struct{}
 	cancel    context.CancelFunc
 
-	mu        sync.Mutex
-	active    map[string]*emitting
+	mu     sync.Mutex
+	active map[string]*emitting
+	// families are the declaration's families, by identifier, and offered the members offered now.
+	families  map[string]Stream
+	offered   map[string]Offered
 	ended     bool
 	closing   bool
 	endedOnce sync.Once
@@ -287,6 +307,8 @@ func StartWith(ctx context.Context, d Declaration, getenv func(string) string) (
 	resp, err := pluginv1.NewRegisterClient(conn).Register(ctx, &pluginv1.RegisterRequest{
 		Plugin: env.Plugin, Unit: env.Unit, Token: env.Token, Protocol: uint32(base.PluginContract),
 		Language: "go", SdkLine: SDKLine, Declared: d.surface(),
+		// This library offers a family's members, so a Manifest may declare a family.
+		Families: true,
 		// This library writes the shared ring, so a stream of it that tolerates loss may be carried there.
 		Transports: []pluginv1.Control_Activate_Transport{pluginv1.Control_Activate_TRANSPORT_SHARED_OBJECT,
 			pluginv1.Control_Activate_TRANSPORT_ORDERED_STREAM, pluginv1.Control_Activate_TRANSPORT_FRAMED_STREAM},
@@ -313,6 +335,12 @@ func StartWith(ctx context.Context, d Declaration, getenv func(string) string) (
 		admission: Admission{Restricted: resp.Outcome == pluginv1.RegisterResponse_OUTCOME_ACCEPTED_WITH_RESTRICTIONS, Granted: scopeOf(resp.Granted), Withheld: scopeOf(resp.Withheld)},
 		conn:      conn, listener: listener, stream: stream, envelopes: base.NewEnvelopes(resp.SessionId),
 		events: make(chan any, 64), done: make(chan struct{}), cancel: cancel, active: map[string]*emitting{},
+		families: map[string]Stream{}, offered: map[string]Offered{},
+	}
+	for _, s := range d.Streams {
+		if s.Family {
+			u.families[s.ID] = s
+		}
 	}
 	if err := u.send(&pluginv1.Envelope{Payload: &pluginv1.Envelope_Session{Session: &pluginv1.SessionMessage{Kind: &pluginv1.SessionMessage_Open_{Open: &pluginv1.SessionMessage_Open{}}}}}); err != nil {
 		u.finish(Ended{Cause: "protocol failure", Line: err.Error()})
@@ -578,6 +606,145 @@ func (u *Unit) Emit(stream string, payload []byte) error {
 		return &base.Refusal{Code: "stream.inactive", Message: fmt.Sprintf("the transport of %s took nothing: %v", stream, err)}
 	}
 	return nil
+}
+
+// Offered is a member of a family the unit offered: Stream is <family>.<key>, the name it is started and
+// emitted on by.
+type Offered struct {
+	Stream, Family, Key string
+	MaxFrame            int64
+	Label               string
+}
+
+// Offer says what an offer may narrow: a largest frame no larger than the family's, and a label of its
+// own. Zero values keep the family's.
+type Offer struct {
+	MaxFrame int64
+	Label    string
+}
+
+const (
+	keyWidth     = 32
+	labelCeiling = 64
+)
+
+func keyOK(key string) bool {
+	if len(key) == 0 || len(key) > keyWidth {
+		return false
+	}
+	for _, c := range key {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func labelOK(label string) bool {
+	if len(label) > labelCeiling {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		if label[i] < 0x20 || label[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// Offer makes a member of one of the unit's families: <family>.<key>, which a client may then start, and
+// which is emitted on as any stream once the Core activates it. It is checked here as the Core checks it,
+// in the same order, and refused with the Core's code; the Core checks it again.
+func (u *Unit) Offer(family, key string, o Offer) (Offered, error) {
+	refused := func(code, format string, args ...any) (Offered, error) {
+		return Offered{}, &base.Refusal{Code: code, Message: fmt.Sprintf(format, args...)}
+	}
+	u.mu.Lock()
+	f, declared := u.families[family]
+	count := 0
+	for _, other := range u.offered {
+		if other.Family == family {
+			count++
+		}
+	}
+	member := family + "." + key
+	_, already := u.offered[member]
+	u.mu.Unlock()
+	instances, maxFrame := f.Instances, f.MaxFrame
+	if instances == 0 {
+		instances = 8
+	}
+	if maxFrame == 0 {
+		maxFrame = 1 << 20
+	}
+	switch {
+	case !declared:
+		return refused("scope.undeclared", "the Plugin declares no family %s", family)
+	case !slices.Contains(u.admission.Granted.Streams, family):
+		return refused("scope.withheld", "the family %s is declared and not granted", family)
+	case !keyOK(key):
+		return refused("stream.member.key", "the key %q is not [a-z0-9-], 1 to %d bytes", key, keyWidth)
+	case already:
+		return refused("stream.member.offered", "the member %s is already offered", member)
+	case count >= instances:
+		return refused("stream.family.full", "the family %s already has its %d members", family, instances)
+	case o.MaxFrame > maxFrame:
+		return refused("stream.member.max_frame", "the member's largest frame, %d bytes, is above the family's %d", o.MaxFrame, maxFrame)
+	case o.MaxFrame < 0:
+		return refused("stream.member.max_frame", "the member's largest frame, %d bytes, is not a size", o.MaxFrame)
+	case !labelOK(o.Label):
+		return refused("stream.member.label", "the label %q is not printable ASCII of at most %d bytes", o.Label, labelCeiling)
+	}
+	offered := Offered{Stream: member, Family: family, Key: key, MaxFrame: maxFrame, Label: f.Label}
+	if o.MaxFrame > 0 {
+		offered.MaxFrame = o.MaxFrame
+	}
+	if o.Label != "" {
+		offered.Label = o.Label
+	}
+	u.mu.Lock()
+	u.offered[member] = offered
+	u.mu.Unlock()
+	err := u.send(&pluginv1.Envelope{Payload: &pluginv1.Envelope_Session{Session: &pluginv1.SessionMessage{Kind: &pluginv1.SessionMessage_StreamOffer_{
+		StreamOffer: &pluginv1.SessionMessage_StreamOffer{Family: family, Key: key, MaxFrame: uint64(o.MaxFrame), Label: o.Label}}}}})
+	if err != nil {
+		u.mu.Lock()
+		delete(u.offered, member)
+		u.mu.Unlock()
+		return Offered{}, err
+	}
+	return offered, nil
+}
+
+// Withdraw ends a member the unit offered: the name no longer exists, whatever flowed on it stops, and an
+// emission on it is refused as on any stream not active.
+func (u *Unit) Withdraw(family, key string) error {
+	member := family + "." + key
+	u.mu.Lock()
+	_, offered := u.offered[member]
+	delete(u.offered, member)
+	if flow := u.active[member]; flow != nil {
+		flow.close()
+	}
+	delete(u.active, member)
+	u.mu.Unlock()
+	if !offered {
+		return &base.Refusal{Code: "stream.member.unknown", Message: fmt.Sprintf("the member %s is not offered", member)}
+	}
+	return u.send(&pluginv1.Envelope{Payload: &pluginv1.Envelope_Session{Session: &pluginv1.SessionMessage{Kind: &pluginv1.SessionMessage_StreamWithdraw_{
+		StreamWithdraw: &pluginv1.SessionMessage_StreamWithdraw{Family: family, Key: key}}}}})
+}
+
+// Offers are the members the unit has offered and not withdrawn, in the order of their names.
+func (u *Unit) Offers() []Offered {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	out := make([]Offered, 0, len(u.offered))
+	for _, o := range u.offered {
+		out = append(out, o)
+	}
+	slices.SortFunc(out, func(a, b Offered) int { return strings.Compare(a.Stream, b.Stream) })
+	return out
 }
 
 // emitting is one activated stream: the library's connection to its transport, and the next sequence.
